@@ -68,9 +68,16 @@ class SASRec(nn.Module):
         self.norm=nn.LayerNorm(d)
         nn.init.normal_(self.item.weight,std=.02);nn.init.normal_(self.pos.weight,std=.02)
         with torch.no_grad(): self.item.weight[0].zero_()
+    def item_table(self):
+        """[n_items+1, d] item representations (row 0 = padding), used for input and output."""
+        return self.item.weight
     def encode(self,seq):
+        """Hidden state of the last position: [b, d]."""
+        return self.encode_all(seq)[:,-1,:]
+    def encode_all(self,seq):
+        """Hidden states of every position (causal): [b, l, d]."""
         b,l=seq.shape
-        x=self.item(seq)+self.pos(torch.arange(l,device=seq.device))[None,:,:]
+        x=F.embedding(seq,self.item_table(),padding_idx=0)+self.pos(torch.arange(l,device=seq.device))[None,:,:]
         # Block future positions and padding keys, but always let a position see
         # itself. Otherwise left-padded rows are fully masked and attention
         # returns NaN in eval mode for every user with history < max_len.
@@ -78,9 +85,83 @@ class SASRec(nn.Module):
         eye=torch.eye(l,device=seq.device,dtype=torch.bool)
         blocked=(causal[None]|seq.eq(0)[:,None,:])&~eye[None]
         hidden=self.encoder(x,mask=blocked.repeat_interleave(self.heads,dim=0))
-        return self.norm(hidden[:,-1,:])
+        return self.norm(hidden)
     def forward(self,seq):
-        return self.encode(seq)@self.item.weight[1:].T
+        return self.encode(seq)@self.item_table()[1:].T
+
+
+class GraphSASRec(SASRec):
+    """SASRec whose item representations are fused with frozen LightGCN item embeddings.
+
+    fuse='add':  e_i = id_i + W g_i   (g = standardized LightGCN embedding, W learned, init 0.02·I)
+    fuse='init': id_i initialised from 0.02·g_i and fine-tuned; no graph term afterwards.
+    The same table is used to embed the input sequence and to score candidate items, so the
+    graph signal reaches both sides of SASRec. g comes from the training graph only.
+    """
+    def __init__(self,n_items,graph_item,d=64,max_len=50,heads=2,layers=2,dropout=.1,fuse='add'):
+        super().__init__(n_items,d=d,max_len=max_len,heads=heads,layers=layers,dropout=dropout)
+        g=torch.as_tensor(graph_item,dtype=torch.float32)
+        assert g.shape[0]==n_items
+        g=(g-g.mean(0))/(g.std(0)+1e-6)
+        g=torch.cat([torch.zeros(1,g.shape[1]),g])  # padding row
+        self.fuse=fuse
+        if fuse=='init':
+            assert g.shape[1]==d,'fuse=init needs LightGCN dim == SASRec dim'
+            with torch.no_grad(): self.item.weight.copy_(.02*g)
+        elif fuse=='add':
+            self.register_buffer('graph',g)
+            self.proj=nn.Linear(g.shape[1],d,bias=False)
+            with torch.no_grad():
+                self.proj.weight.zero_()
+                k=min(d,g.shape[1]);self.proj.weight[:k,:k]=.02*torch.eye(k)
+        else:
+            raise ValueError(fuse)
+    def item_table(self):
+        if self.fuse=='add': return self.item.weight+self.proj(self.graph)
+        return self.item.weight
+
+
+def normalized_adj(edges,n_users,n_items):
+    """Symmetric D^-1/2 A D^-1/2 of the bipartite user–item graph (users first)."""
+    u=torch.as_tensor(edges[:,0],dtype=torch.long)
+    i=torch.as_tensor(edges[:,1],dtype=torch.long)+n_users
+    src=torch.cat([u,i]);dst=torch.cat([i,u]);n=n_users+n_items
+    degree=torch.bincount(src,minlength=n).float().clamp_min(1)
+    values=degree[src].rsqrt()*degree[dst].rsqrt()
+    return torch.sparse_coo_tensor(torch.stack([src,dst]),values,(n,n)).coalesce()
+
+
+class SymmetricSpMM(torch.autograd.Function):
+    """y = A x for a symmetric sparse A in CSR. Backward is A^T g = A g, which avoids
+    PyTorch's slow COO transpose path on CPU (about 10x faster per step)."""
+    @staticmethod
+    def forward(ctx,adj,x):
+        ctx.adj=adj;return adj@x
+    @staticmethod
+    def backward(ctx,grad):
+        return None,ctx.adj@grad
+
+
+class LightGCN(nn.Module):
+    """LightGCN (He et al., 2020): weight-free neighbourhood averaging, layer-mean readout, BPR."""
+    def __init__(self,n_users,n_items,edges,d=64,layers=3,reg=1e-4):
+        super().__init__()
+        self.n_users=n_users;self.n_items=n_items;self.layers=layers;self.reg=reg
+        self.user=nn.Embedding(n_users,d);self.item=nn.Embedding(n_items,d)
+        nn.init.normal_(self.user.weight,std=.1);nn.init.normal_(self.item.weight,std=.1)
+        # Not a state-dict buffer: rebuilt from the edges, keeps the .pt small.
+        self.register_buffer('adj',normalized_adj(edges,n_users,n_items).to_sparse_csr(),persistent=False)
+    def encode(self):
+        x=torch.cat([self.user.weight,self.item.weight]);out=[x]
+        for _ in range(self.layers):
+            x=SymmetricSpMM.apply(self.adj,x);out.append(x)
+        z=torch.stack(out).mean(0)
+        return z[:self.n_users],z[self.n_users:]
+    def bpr(self,u,i,j):
+        users,items=self.encode()
+        pos=(users[u]*items[i]).sum(-1);neg=(users[u]*items[j]).sum(-1)
+        reg=self.reg*.5*(self.user(u).square().sum()+self.item(i).square().sum()+self.item(j).square().sum())/len(u)
+        return F.softplus(neg-pos).mean()+reg
 
 class NGCF(nn.Module):
     """NGCF-style message passing with bi-interaction term and BPR loss.

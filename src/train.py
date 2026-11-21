@@ -5,6 +5,8 @@ python -m src.train --model deepfm --epochs 3
 python -m src.train --model ngcf --epochs 3
 python -m src.train --model sasrec --eval-only     # reuse results/sasrec_seed42.pt
 python -m src.train --dataset beauty --model deepfm --init-std 0.01   # Amazon Beauty (data/processed_beauty)
+python -m src.train --model lightgcn --dim 64 --epochs 300 --eval-every 10   # also saves lightgcn_seed{seed}_emb.pt
+python -m src.train --model sasrec_lgcn --dim 64 --epochs 50 --lgcn-fuse add  # SASRec + LightGCN item embeddings
 
 Writes to --out:
   {model}_seed{seed}.csv          validation + test metrics
@@ -21,7 +23,9 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader,TensorDataset
 from .common import seed_everything, read_data, rank_metrics, seen_matrix, sample_unseen, heldout_splits
-from .models import DeepFM,FieldDeepFM,SASRec,NGCF
+from .models import DeepFM,FieldDeepFM,SASRec,NGCF,LightGCN,GraphSASRec
+
+SEQ=('sasrec','sasrec_lgcn');GRAPH=('ngcf','lightgcn')
 
 
 def features(path,n_users,n_items,device):
@@ -77,20 +81,47 @@ def sequence_rows(histories,max_len):
     return torch.tensor(inputs,dtype=torch.long),torch.tensor(targets,dtype=torch.long)
 
 
+def sequence_windows(histories,max_len):
+    """SASRec-paper style training data: each history (minus its last item) is cut into
+    non-overlapping windows of max_len from the end; the target at every position is the
+    next item. Same next-item targets as `sequence_rows`, ~max_len times fewer sequences."""
+    inputs=[];targets=[]
+    for h in histories:
+        x=[i+1 for i in h[:-1]];y=[i+1 for i in h[1:]]
+        for end in range(len(x),0,-max_len):
+            start=max(0,end-max_len);pad=max_len-(end-start)
+            inputs.append([0]*pad+x[start:end]);targets.append([0]*pad+y[start:end])
+    return torch.tensor(inputs,dtype=torch.long),torch.tensor(targets,dtype=torch.long)
+
+
+def fast_dropout(input,p=0.5,training=True,inplace=False):
+    """F.dropout with a rand() mask: same distribution, but bernoulli_ is very slow on Windows CPU."""
+    if not training or p==0: return input
+    return input*(torch.rand_like(input)>=p)/(1-p)
+
+
 def fit(args,model,tr,histories,val_hist,valid,nu,ni,device,uf=None,gf=None):
     """Train on `histories` (train split); early-stop on validation NDCG@10 using `val_hist`."""
     opt=torch.optim.Adam(model.parameters(),lr=args.lr)
     rng=np.random.default_rng(args.seed)
     seen=seen_matrix(tr,ni)
     positives=tr[['user_idx','item_idx']].to_numpy(dtype=np.int64)
-    if args.model=='sasrec':
-        sequences,labels=sequence_rows(histories,args.max_len)
+    if args.model in SEQ:
+        rows=sequence_windows if args.seq_train=='windows' else sequence_rows
+        sequences,labels=rows(histories,args.max_len)
         loader=DataLoader(TensorDataset(sequences,labels),batch_size=args.batch,shuffle=True)
-    best={'NDCG@10':-1.,'epoch':0,'state':None};bad=0
-    for epoch in range(1,args.epochs+1):
+    best={'NDCG@10':-1.,'epoch':0,'state':None};bad=0;start=1
+    ckpt=getattr(args,'ckpt_path',None)
+    if ckpt and args.resume and Path(ckpt).exists():
+        c=torch.load(ckpt,map_location=device,weights_only=False)
+        model.load_state_dict(c['model']);opt.load_state_dict(c['opt']);best=c['best'];bad=c['bad'];start=c['epoch']+1
+        rng.bit_generator.state=c['rng'];torch.set_rng_state(c['torch_rng'])
+        print(f'resumed after epoch {c["epoch"]}',flush=True)
+        if bad>=args.patience: start=args.epochs+1  # it had already early-stopped
+    for epoch in range(start,args.epochs+1):
         model.train();losses=[]
-        if args.model=='ngcf':
-            # NGCF propagates across the entire graph for each optimizer step.
+        if args.model in GRAPH:
+            # NGCF/LightGCN propagate across the entire graph for each optimizer step.
             rng.shuffle(positives)
             for chunk in np.array_split(positives,max(1,int(np.ceil(len(positives)/args.graph_batch)))):
                 j=sample_unseen(chunk[:,0],seen,rng)
@@ -111,7 +142,12 @@ def fit(args,model,tr,histories,val_hist,valid,nu,ni,device,uf=None,gf=None):
                     loss=nn.functional.binary_cross_entropy_with_logits(logit,y)
                 else:
                     seq,y=[x.to(device) for x in batch]
-                    loss=nn.functional.cross_entropy(model(seq),y)
+                    if args.seq_train=='windows':
+                        # Next-item loss at every non-padding position.
+                        h=model.encode_all(seq);m=y.gt(0)
+                        loss=nn.functional.cross_entropy(h[m]@model.item_table()[1:].T,y[m]-1)
+                    else:
+                        loss=nn.functional.cross_entropy(model(seq),y)
                 loss.backward();opt.step();losses.append(float(loss.item()))
         msg=f'{args.model} epoch {epoch}/{args.epochs} loss={np.mean(losses):.4f}'
         if epoch%args.eval_every==0 or epoch==args.epochs:
@@ -122,6 +158,12 @@ def fit(args,model,tr,histories,val_hist,valid,nu,ni,device,uf=None,gf=None):
                       'state':{k:v.detach().clone() for k,v in model.state_dict().items()}};bad=0
             else:
                 bad+=1
+            if ckpt:
+                # Resumable: everything needed to continue from this validation check.
+                tmp=Path(str(ckpt)+'.tmp')
+                torch.save({'model':model.state_dict(),'opt':opt.state_dict(),'best':best,'bad':bad,'epoch':epoch,
+                            'rng':rng.bit_generator.state,'torch_rng':torch.get_rng_state()},tmp)
+                tmp.replace(ckpt)
             if bad>=args.patience:
                 print(msg+' (early stop)',flush=True);break
         print(msg,flush=True)
@@ -135,7 +177,7 @@ def score_all(args,model,histories,nu,ni,device,uf=None,gf=None):
     """Full [users, items] score matrix given each user's (chronological) history."""
     model.eval()
     scores=np.empty((nu,ni),dtype=np.float32)
-    if args.model=='ngcf':
+    if args.model in GRAPH:
         eu,ei=model.encode()
         for start in range(0,nu,args.eval_batch):
             scores[start:start+args.eval_batch]=(eu[start:start+args.eval_batch]@ei.T).cpu().numpy()
@@ -143,7 +185,7 @@ def score_all(args,model,histories,nu,ni,device,uf=None,gf=None):
     items=torch.arange(ni,device=device)
     for start in range(0,nu,args.eval_batch):
         end=min(start+args.eval_batch,nu)
-        if args.model=='sasrec':
+        if args.model in SEQ:
             seq=np.zeros((end-start,args.max_len),dtype=np.int64)
             for row,u in enumerate(range(start,end)):
                 hist=[i+1 for i in histories[u][-args.max_len:]]
@@ -176,23 +218,35 @@ def train(args):
         model=DeepFM(nu,ni,*cats,d=args.dim).to(device)
     elif args.model=='sasrec':
         model=SASRec(ni,d=args.dim,max_len=args.max_len,dropout=args.dropout).to(device)
+    elif args.model=='sasrec_lgcn':
+        emb_path=Path(args.lgcn_emb or output/f'lightgcn_seed{args.seed}_emb.pt')
+        graph_item=torch.load(emb_path,map_location='cpu')['item']
+        print('LightGCN item embeddings',tuple(graph_item.shape),'from',emb_path,'fuse',args.lgcn_fuse)
+        model=GraphSASRec(ni,graph_item,d=args.dim,max_len=args.max_len,dropout=args.dropout,fuse=args.lgcn_fuse).to(device)
+    elif args.model=='lightgcn':
+        model=LightGCN(nu,ni,tr[['user_idx','item_idx']].to_numpy(dtype=np.int64),d=args.dim,layers=args.layers,reg=args.reg).to(device)
     else:
         model=NGCF(nu,ni,tr[['user_idx','item_idx']].to_numpy(dtype=np.int64),d=args.dim).to(device)
-    stem=f'{args.model}_seed{args.seed}'
+    stem=f'{args.model}_{args.lgcn_fuse}_seed{args.seed}' if args.model=='sasrec_lgcn' else f'{args.model}_seed{args.seed}'
     splits=heldout_splits(path,histories)  # loo2: validation,test   loo3: fusion,validation,test
     best_epoch=None
     if args.eval_only:
         model.load_state_dict(torch.load(output/f'{stem}.pt',map_location=device))
     else:
+        args.ckpt_path=output/f'{stem}_ckpt.pt'
         best_epoch=fit(args,model,tr,histories,*splits['validation'],nu,ni,device,uf,gf)
         torch.save(model.state_dict(),output/f'{stem}.pt')
+    if args.model=='lightgcn':
+        # Embeddings from the TRAIN graph only; consumed by --model sasrec_lgcn.
+        with torch.no_grad(): eu,ei=model.encode()
+        torch.save({'user':eu.cpu(),'item':ei.cpu()},output/f'lightgcn_seed{args.seed}_emb.pt')
 
     # Every split ranks all items minus that split's history (train + earlier held-out
     # items). Model weights are fixed (trained on train only).
     train_edges=tr[['user_idx','item_idx']].to_numpy(dtype=np.int64)
     rows=[];tops={};cache=None
     for split,(hist,truth) in splits.items():
-        if args.model=='sasrec':
+        if args.model in SEQ:
             scores=score_all(args,model,hist,nu,ni,device,uf,gf)
         elif args.model=='ngcf' and args.ngcf_infer_graph=='history':
             # Opt-in: propagate over train + held-out history edges, so NGCF sees the
@@ -215,7 +269,7 @@ def train(args):
 
 if __name__=='__main__':
     p=argparse.ArgumentParser()
-    p.add_argument('--model',required=True,choices=['deepfm','sasrec','ngcf'])
+    p.add_argument('--model',required=True,choices=['deepfm','sasrec','ngcf','lightgcn','sasrec_lgcn'])
     p.add_argument('--dataset',choices=['movielens','beauty'],default='movielens')
     p.add_argument('--data',default=None,help='default: data/processed (movielens) or data/processed_beauty')
     p.add_argument('--out',default=None,help='default: results (movielens) or results/beauty')
@@ -233,11 +287,20 @@ if __name__=='__main__':
     p.add_argument('--patience',type=int,default=3,help='stop after N validations without NDCG@10 gain')
     p.add_argument('--ngcf-infer-graph',choices=['train','history'],default='train',
                    help="NGCF scoring graph: 'train' (v1/v2 default) or train + held-out history edges")
+    p.add_argument('--seq-train',choices=['prefix','windows'],default='prefix',
+                   help="SASRec training rows: every prefix (original) or paper-style windows with a loss at every position")
+    p.add_argument('--fast-dropout',action='store_true',help='use rand()-mask dropout (much faster on Windows CPU)')
+    p.add_argument('--resume',action='store_true',help='continue from <out>/{stem}_ckpt.pt (saved at every validation check)')
     p.add_argument('--eval-only',action='store_true',help='load {model}_seed{seed}.pt instead of training')
     p.add_argument('--scores-dir',default=None,help='where to save full score matrices (default: <out>/scores)')
     p.add_argument('--dropout',type=float,default=.1,help='SASRec dropout')
+    p.add_argument('--layers',type=int,default=3,help='LightGCN propagation layers')
+    p.add_argument('--reg',type=float,default=1e-4,help='LightGCN L2 on ego embeddings')
+    p.add_argument('--lgcn-emb',default=None,help='LightGCN embedding file (default <out>/lightgcn_seed{seed}_emb.pt)')
+    p.add_argument('--lgcn-fuse',choices=['add','init'],default='add',help='how SASRec uses LightGCN item embeddings')
     p.add_argument('--init-std',type=float,default=None,help='Beauty FieldDeepFM embedding init std (default N(0,1))')
     a=p.parse_args()
+    if a.fast_dropout: nn.functional.dropout=fast_dropout  # nn.Dropout and the Transformer layers call F.dropout
     a.data=a.data or ('data/processed_beauty' if a.dataset=='beauty' else 'data/processed')
     a.out=a.out or ('results/beauty' if a.dataset=='beauty' else 'results')
     train(a)

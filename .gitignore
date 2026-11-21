@@ -19,3 +19,6 @@ beauty_results*.zip
 
 # SASRec replication resume checkpoints
 results/sasrec_paper/*_ckpt.pt
+# resumable training checkpoints (src.train --resume)
+results/**/*_ckpt.pt
+results/**/*_ckpt.pt.tmp

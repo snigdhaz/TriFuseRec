@@ -52,6 +52,26 @@ python -m src.report --runs runs/main_loo3/seed*/fusion --tag main_loo3 \
     --ablations runs/main_loo3/aggregate/ablation_summary.csv
 ```
 
+## Representation-level fusion: LightGCN embeddings in SASRec
+LightGCN is trained on the training graph only; its item embeddings then initialise (`init`)
+or are added to (`add`) SASRec's item table, used for both the input sequence and scoring.
+All SASRec variants use paper-style training (`--seq-train windows`: one window per
+sequence, next-item loss at every position) so they are compared under identical settings.
+Results (3 seeds, paired bootstrap CIs): `results/lgcn_sasrec/comparison.md`.
+```bash
+# MovieLens-1M (Beauty: --dataset beauty --dim 32 --graph-batch 4096; out results/beauty/lgcn_sasrec)
+for s in 42 43 44; do
+  python -m src.train --model lightgcn --dim 64 --epochs 300 --eval-every 10 --patience 3 --lr 0.005 \
+      --graph-batch 8192 --seed $s --out results/lgcn_sasrec --resume
+  for m in "sasrec" "sasrec_lgcn --lgcn-fuse add" "sasrec_lgcn --lgcn-fuse init"; do
+    python -m src.train --model $m --dim 64 --epochs 100 --eval-every 2 --patience 4 --batch 128 \
+        --seq-train windows --fast-dropout --seed $s --out results/lgcn_sasrec --resume
+  done
+done
+python -m src.compare_lgcn
+```
+Add `--resume` to any run to continue from its last validation checkpoint.
+
 ## Code map
 | File | Purpose |
 |---|---|
